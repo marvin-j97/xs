@@ -18,7 +18,7 @@ use scru128::Scru128Id;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use fjall::{Config, Keyspace, PartitionCreateOptions, PartitionHandle};
+use fjall::{Database, Keyspace, KeyspaceCreateOptions};
 
 // Context with all bits set to zero for system operations
 pub const ZERO_CONTEXT: Scru128Id = Scru128Id::from_bytes([0; 16]);
@@ -177,10 +177,10 @@ enum GCTask {
 #[derive(Clone)]
 pub struct Store {
     pub path: PathBuf,
-    keyspace: Keyspace,
-    frame_partition: PartitionHandle,
-    idx_topic: PartitionHandle,
-    idx_context: PartitionHandle,
+    keyspace: Database,
+    frame_partition: Keyspace,
+    idx_topic: Keyspace,
+    idx_context: Keyspace,
     contexts: Arc<RwLock<HashSet<Scru128Id>>>,
     broadcast_tx: broadcast::Sender<Frame>,
     gc_tx: UnboundedSender<GCTask>,
@@ -188,23 +188,19 @@ pub struct Store {
 
 impl Store {
     pub fn new(path: PathBuf) -> Store {
-        let config = Config::new(path.join("fjall"));
-        let keyspace = config
-            .flush_workers(1)
-            .compaction_workers(1)
-            .open()
+        let config = Database::builder(path.join("fjall"));
+        let db = config.worker_count(2).open().unwrap();
+
+        let frame_partition = db
+            .keyspace("stream", KeyspaceCreateOptions::default())
             .unwrap();
 
-        let frame_partition = keyspace
-            .open_partition("stream", PartitionCreateOptions::default())
+        let idx_topic = db
+            .keyspace("idx_topic", KeyspaceCreateOptions::default())
             .unwrap();
 
-        let idx_topic = keyspace
-            .open_partition("idx_topic", PartitionCreateOptions::default())
-            .unwrap();
-
-        let idx_context = keyspace
-            .open_partition("idx_context", PartitionCreateOptions::default())
+        let idx_context = db
+            .keyspace("idx_context", KeyspaceCreateOptions::default())
             .unwrap();
 
         let (broadcast_tx, _) = broadcast::channel(1024);
@@ -215,7 +211,7 @@ impl Store {
 
         let store = Store {
             path: path.clone(),
-            keyspace: keyspace.clone(),
+            keyspace: db.clone(),
             frame_partition: frame_partition.clone(),
             idx_topic: idx_topic.clone(),
             idx_context: idx_context.clone(),
@@ -430,7 +426,10 @@ impl Store {
         self.idx_topic
             .prefix(idx_topic_key_prefix(context_id, topic))
             .rev()
-            .find_map(|kv| self.get(&idx_topic_frame_id_from_key(&kv.unwrap().0)))
+            .find_map(|kv| {
+                let key = kv.key().unwrap();
+                self.get(&idx_topic_frame_id_from_key(&key))
+            })
     }
 
     #[tracing::instrument(skip(self), fields(id = %id.to_string()))]
@@ -582,7 +581,7 @@ impl Store {
                     self.idx_context
                         .range((start_key, end_key))
                         .filter_map(move |r| {
-                            let (key, _) = r.ok()?;
+                            let (key, _) = r.into_inner().ok()?;
                             let frame_id_bytes = &key[16..];
                             let frame_id = Scru128Id::from_bytes(frame_id_bytes.try_into().ok()?);
                             self.get(&frame_id)
@@ -595,11 +594,10 @@ impl Store {
                     None => (Bound::Unbounded, Bound::Unbounded),
                 };
 
-                Box::new(
-                    self.frame_partition
-                        .range(range)
-                        .map(|r| deserialize_frame(r.unwrap())),
-                )
+                Box::new(self.frame_partition.range(range).map(|r| {
+                    let kv = r.into_inner().unwrap();
+                    deserialize_frame(kv)
+                }))
             }
         }
     }
@@ -613,7 +611,7 @@ impl Store {
         if let Some(ctx_id) = context_id {
             let prefix = idx_topic_key_prefix(ctx_id, topic);
             Box::new(self.idx_topic.prefix(prefix).filter_map(move |r| {
-                let (key, _) = r.ok()?;
+                let key = r.key().ok()?;
                 let frame_id = idx_topic_frame_id_from_key(&key);
                 if let Some(last) = last_id {
                     if frame_id <= *last {
@@ -629,7 +627,7 @@ impl Store {
             };
 
             Box::new(self.frame_partition.range(range).filter_map(move |r| {
-                let frame = deserialize_frame(r.unwrap());
+                let frame = deserialize_frame(r.into_inner().unwrap());
                 if frame.topic == topic {
                     Some(frame)
                 } else {
@@ -660,7 +658,8 @@ fn spawn_gc_worker(mut gc_rx: UnboundedReceiver<GCTask>, store: Store) {
                         .rev() // Scan from newest to oldest
                         .skip(keep as usize)
                         .map(|r| {
-                            Scru128Id::from_bytes(idx_topic_frame_id_from_key(&r.unwrap().0).into())
+                            let key = r.key().unwrap();
+                            Scru128Id::from_bytes(idx_topic_frame_id_from_key(&key).into())
                         })
                         .collect();
 
